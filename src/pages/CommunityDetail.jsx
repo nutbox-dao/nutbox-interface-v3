@@ -694,6 +694,7 @@ export default function CommunityDetail() {
           key={`${activeChainId}:${address.toLowerCase()}:${account?.toLowerCase() || 'anonymous'}:${addPoolMode}`}
           communityAddress={address}
           communityTokenAddress={community.cToken}
+          tagAiSocialCurationSupported={community.tagAiCommunityAddress?.toLowerCase() === address.toLowerCase()}
           activePools={activePools}
           initialPoolType={addPoolMode === 'nft' ? 'index-broker-nft' : ''}
           draftScope={addPoolMode === 'nft' ? 'create-nft' : ''}

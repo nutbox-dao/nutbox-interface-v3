@@ -15,6 +15,7 @@ import {
 import { getPoolTypeLabel, getPoolTypeBadgeClass, shortenAddress } from '../../utils/helpers';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { registerMiningPool } from '../../config/subgraph';
+import { BSC_CHAIN_ID } from '../../config/contracts';
 import useTimedActionLoading from '../../hooks/useTimedActionLoading';
 import IndexBrokerNFTPoolFields from './IndexBrokerNFTPoolFields';
 import {
@@ -42,6 +43,7 @@ import {
   saveAddPoolDraft,
 } from '../../utils/addPoolDraft';
 import { prepareTradeCurationPool } from '../../utils/tradeCuration';
+import { readSocialPoolCreation } from '../../utils/socialCuration';
 import './AddPoolModal.css';
 
 const ERC20_INTERFACE = new ethers.Interface(ERC20ABI);
@@ -115,6 +117,7 @@ function effectiveAmmFee(value) {
 export default function AddPoolModal({
   communityAddress,
   communityTokenAddress,
+  tagAiSocialCurationSupported,
   activePools,
   initialPoolType = '',
   draftScope = '',
@@ -159,6 +162,10 @@ export default function AddPoolModal({
   const initialActivePoolKeys = getAddPoolDraftPoolKeys(activePools);
 
   const [poolType, setPoolType] = useState(initialPoolType || restoredDraft?.poolType || '');
+  const isSocialCuration = poolType === 'social-curation';
+  const isTradeCuration = poolType === 'trade-curation';
+  const isCuration = isSocialCuration || isTradeCuration;
+  const socialFactoryAvailable = Number(network.id) === BSC_CHAIN_ID && Boolean(contracts.SocialCurationFactory);
   const [poolName, setPoolName] = useState(restoredDraft?.poolName || '');
   const [stakeTokenAddress, setStakeTokenAddress] = useState(restoredDraft?.stakeTokenAddress || '');
   const [lockDuration, setLockDuration] = useState(restoredDraft?.lockDuration || '');
@@ -201,6 +208,14 @@ export default function AddPoolModal({
   const draftCompletedRef = useRef(false);
   const draftStorageWarningRef = useRef(false);
   const [settingsFee, setSettingsFee] = useState(null);
+  const [socialCreation, setSocialCreation] = useState(null);
+  const socialCreationBlockReason = !socialFactoryAvailable ? 'creationUnavailable'
+    : socialCreation?.created ? 'creationAlreadyUsed'
+      : !tagAiSocialCurationSupported ? 'creationNotLinked'
+        : socialCreation?.failed ? 'creationReadFailed'
+          : !socialCreation ? 'creationChecking'
+            : !socialCreation.approved ? 'creationNotApproved'
+              : !socialCreation.usesHourlyCalculator ? 'creationRequiresHourly' : null;
   const [indexBrokerConfig, setIndexBrokerConfig] = useState(() => {
     const restoredConfig = restoredDraft?.indexBrokerConfig;
     const restoredReceiver = String(restoredConfig?.fundsReceiver || '').trim();
@@ -363,14 +378,26 @@ export default function AddPoolModal({
     };
   }, [draftStorageKey]);
 
-  // Load operation fee on mount
   useEffect(() => {
     if (!readProvider) return;
-    const committeeContract = new ethers.Contract(contracts.Committee, [
-      'function getCommunitySettingsFee() view returns (uint256)',
-    ], readProvider);
-    committeeContract.getCommunitySettingsFee().then(fee => setSettingsFee(fee)).catch(() => {});
-  }, [readProvider, contracts]);
+    let cancelled = false;
+    if (socialFactoryAvailable && initialPoolType !== 'index-broker-nft') {
+      readSocialPoolCreation({ readProvider, contracts, communityAddress }).then(result => {
+        if (cancelled) return;
+        setSocialCreation(result);
+        setSettingsFee(result.fee);
+      }).catch(error => {
+        console.error('Failed to check social pool creation status:', error);
+        if (!cancelled) setSocialCreation({ failed: true });
+      });
+    } else {
+      const committee = new ethers.Contract(contracts.Committee, CommitteeABI, readProvider);
+      committee.getCommunitySettingsFee().then(fee => {
+        if (!cancelled) setSettingsFee(fee);
+      }).catch(() => {});
+    }
+    return () => { cancelled = true; };
+  }, [readProvider, contracts, communityAddress, initialPoolType, socialFactoryAvailable]);
 
   useEffect(() => {
     if (!fundsReceiver && account) setFundsReceiver(account);
@@ -1119,6 +1146,9 @@ export default function AddPoolModal({
   };
 
   const validateWizardStep = stepKey => {
+    if (isSocialCuration && socialCreationBlockReason) {
+      throw new Error(t(`socialPool.${socialCreationBlockReason}`));
+    }
     if (stepKey === 'type') {
       if (!poolType) throw new Error(zh ? '请先选择一种矿池类型' : 'Choose a pool type first');
       return;
@@ -1344,16 +1374,16 @@ export default function AddPoolModal({
       toast.error(language === 'zh' ? '已停止创建旧版 NFT 挖矿池，请使用“创建 NFT”' : 'Legacy NFT mining creation is disabled. Use Create NFT.');
       return;
     }
-    const isTradeCuration = poolType === 'trade-curation';
     const isNFTMining = poolType === 'nft-mining';
     const isBasketTVL = poolType === 'basket-tvl';
     const isIndexBroker = poolType === 'index-broker-nft';
-    if (!poolName || (!isNFTMining && !isBasketTVL && !isIndexBroker && !isTradeCuration && !stakeTokenAddress)) {
+    const requiresStakeToken = !isNFTMining && !isBasketTVL && !isIndexBroker && !isCuration;
+    if (!poolName.trim() || (requiresStakeToken && !stakeTokenAddress)) {
       toast.error(language === 'zh' ? '请填写所有字段' : 'Please fill in all fields');
       return;
     }
 
-    if (!isNFTMining && !isBasketTVL && !isIndexBroker && !isTradeCuration && !ethers.isAddress(stakeTokenAddress)) {
+    if (requiresStakeToken && !ethers.isAddress(stakeTokenAddress)) {
       toast.error(language === 'zh' ? '代币地址无效' : 'Invalid token address');
       return;
     }
@@ -1385,9 +1415,24 @@ export default function AddPoolModal({
 
     setLoading(true);
     try {
+      const socialPreflight = isSocialCuration
+        ? await readSocialPoolCreation({ readProvider, contracts, communityAddress })
+        : null;
+      if (socialPreflight?.created) {
+        setSocialCreation(socialPreflight);
+        throw new Error(t('socialPool.creationAlreadyUsed'));
+      }
+      if (socialPreflight && !socialPreflight.approved) {
+        setSocialCreation(socialPreflight);
+        throw new Error(t('socialPool.creationNotApproved'));
+      }
+      if (socialPreflight && !socialPreflight.usesHourlyCalculator) {
+        setSocialCreation(socialPreflight);
+        throw new Error(t('socialPool.creationRequiresHourly'));
+      }
       const writeSigner = await getWriteSigner();
       const communityContract = new ethers.Contract(communityAddress, CommunityABI, writeSigner);
-      let fee = isIndexBroker ? null : await new ethers.Contract(
+      let fee = socialPreflight ? socialPreflight.fee : isIndexBroker ? null : await new ethers.Contract(
         contracts.Committee,
         CommitteeABI,
         readProvider,
@@ -1396,7 +1441,9 @@ export default function AddPoolModal({
       let factoryAddress;
       let meta;
 
-      if (isTradeCuration) {
+      if (socialPreflight) {
+        ({ factoryAddress, meta } = socialPreflight);
+      } else if (isTradeCuration) {
         ({ factoryAddress, meta } = await prepareTradeCurationPool({
           chainId: network.id, contracts, readProvider, communityAddress,
         }));
@@ -1538,15 +1585,15 @@ export default function AddPoolModal({
       // 链上已成功。注册失败只提示等索引，不能当成创建失败。
       let registration = null;
       try {
-        // Trade-curation pools are indexed by the Graph factory listener.
-        if (isTradeCuration) toast.info(t('addPool.toastWaitingIndex'));
+        if (isSocialCuration) toast.info(t('socialPool.creationIndexed'));
+        else if (isTradeCuration) toast.info(t('addPool.toastWaitingIndex'));
         else registration = await registerMiningPool(tx.hash, network.id);
       } catch (registrationError) {
         console.error('Register mining pool failed:', registrationError);
         toast.info(t('addPool.toastWaitingIndex'));
       }
 
-      toast.success(t('addPool.toastSuccess'));
+      if (!isSocialCuration) toast.success(t('addPool.toastSuccess'));
       onSuccess?.(registration);
     } catch (err) {
       console.error('Create pool failed:', err);
@@ -1572,6 +1619,12 @@ export default function AddPoolModal({
   }
   const previewCalculatedWeight = previewWeightForLevel(levelWeights, previewParams.level);
   const poolTypeOptions = [
+    {
+      value: 'social-curation', title: t('socialPool.createTitle'),
+      description: t('socialPool.creationLimit'),
+      enabled: !socialCreationBlockReason,
+      disabledLabel: socialCreationBlockReason ? t(`socialPool.${socialCreationBlockReason}`) : null,
+    },
     {
       value: 'trade-curation', title: t('tradePool.typeName'),
       description: t('tradePool.description'),
@@ -1678,6 +1731,9 @@ export default function AddPoolModal({
                 <div><strong>{zh ? '请检查当前步骤' : 'Check this step'}</strong><span>{stepError}</span></div>
               </div>
             )}
+            {!stepError && currentStep.key !== 'type' && isSocialCuration && socialCreationBlockReason && (
+              <p className="contract-field-feedback" role="status">{t(`socialPool.${socialCreationBlockReason}`)}</p>
+            )}
             {currentStep.key === 'type' && (
               <div className="wizard-choice-grid wizard-pool-type-grid">
                 {selectablePoolTypes.map(option => (
@@ -1694,7 +1750,7 @@ export default function AddPoolModal({
                   >
                     <strong className="wizard-choice-title">{option.title}</strong>
                     <span className="wizard-choice-description">{option.description}</span>
-                    <span className="wizard-choice-badge">{option.enabled ? (option.badge || (zh ? '可创建' : 'Available')) : (zh ? '当前网络不可用' : 'Unavailable on this network')}</span>
+                    <span className="wizard-choice-badge">{option.enabled ? (option.badge || (zh ? '可创建' : 'Available')) : (option.disabledLabel || (zh ? '当前网络不可用' : 'Unavailable on this network'))}</span>
                     <span className="wizard-choice-check">✓</span>
                   </button>
                 ))}
@@ -1710,14 +1766,15 @@ export default function AddPoolModal({
                 <div className="nft-pool-form-grid">
                   <div className="input-group nft-pool-form-wide">
                     <label>{t('addPool.fieldName')}</label>
-                    <input className="input" placeholder={poolType === 'trade-curation' ? t('tradePool.typeName') : zh ? '例如：质押 USDT 获得奖励' : 'e.g. Stake USDT for rewards'} value={poolName} onChange={e => setPoolName(e.target.value)} />
+                    <input className="input" placeholder={isCuration ? selectedType?.title : zh ? '例如：质押 USDT 获得奖励' : 'e.g. Stake USDT for rewards'} value={poolName} onChange={e => setPoolName(e.target.value)} />
                   </div>
-                  {poolType !== 'trade-curation' && <div className="input-group nft-pool-form-wide">
+                  {!isCuration && <div className="input-group nft-pool-form-wide">
                     <label>{t('addPool.fieldStakeToken')}</label>
                     <input className="input" placeholder="0x..." value={stakeTokenAddress} onChange={e => setStakeTokenAddress(e.target.value)} />
                     <div className="contract-field-feedback">{zh ? '填写用户需要质押或锁定的 ERC20 合约地址。' : 'Enter the ERC20 contract users will stake or lock.'}</div>
                   </div>}
-                  {poolType === 'trade-curation' && <p className="contract-field-feedback nft-pool-form-wide">{t('tradePool.creationHint')}</p>}
+                  {isTradeCuration && <p className="contract-field-feedback nft-pool-form-wide">{t('tradePool.creationHint')}</p>}
+                  {isSocialCuration && <p className="contract-field-feedback nft-pool-form-wide">{t('socialPool.creationHint')} {t('socialPool.creationLimit')}</p>}
                   {poolType === 'locking' && (
                     <div className="input-group">
                       <label>{t('addPool.fieldLockDuration')}</label>
@@ -2128,7 +2185,7 @@ export default function AddPoolModal({
                     ✨ {poolName || t('addPool.ratioNewPoolLabel')}
                   </span>
                   <span className="badge badge-active" style={{ fontSize: '10px', padding: '1px 6px', height: 'auto', lineHeight: 'normal', background: 'var(--color-success)', color: '#fff' }}>
-                    {poolType === 'trade-curation' ? t('tradePool.typeName') : poolType === 'staking'
+                    {isCuration ? selectedType?.title : poolType === 'staking'
                       ? 'Staking'
                       : poolType === 'locking'
                         ? 'Locking'
@@ -2212,6 +2269,7 @@ export default function AddPoolModal({
                 {settingsFee !== null && settingsFee > 0n && (
                   <div className="wizard-operation-fee">{t('addPool.operationFee', { fee: ethers.formatEther(settingsFee), symbol: network.nativeCurrency.symbol })}</div>
                 )}
+                {isSocialCuration && <p className="contract-field-feedback">{t('socialPool.creationLimit')}</p>}
               </div>
             </div>
           )}
@@ -2228,7 +2286,7 @@ export default function AddPoolModal({
               {zh ? '上一步' : 'Back'}
             </button>
             {wizardStep === wizardSteps.length - 1 ? (
-              <button type="button" className={`btn ${isValidRatios ? 'btn-primary' : 'btn-secondary'}`} onClick={deployFromWizard} disabled={loading || !isValidRatios}>
+              <button type="button" className={`btn ${isValidRatios ? 'btn-primary' : 'btn-secondary'}`} onClick={deployFromWizard} disabled={loading || !isValidRatios || Boolean(isSocialCuration && socialCreationBlockReason)}>
                 {loading ? <><span className="spinner" /> {zh ? '创建中…' : 'Creating…'}</> : (zh ? '确认并部署' : 'Confirm & Deploy')}
               </button>
             ) : (

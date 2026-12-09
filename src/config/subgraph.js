@@ -1137,6 +1137,7 @@ function mapCommunity(raw, chainId) {
     distribution: normalizeArray(info?.distribution),
     infoCreatedAt: info?.createAt || null,
     tokenVersion: info?.version == null ? null : Number(info.version),
+    tagAiCommunityAddress: info?.socialCurationCommunityAddress || null,
     dexVersion: info?.dexVersion == null ? null : Number(info.dexVersion),
     isImport: Boolean(Number(info?.isImport || 0)),
     tradePair: info?.pair || null,

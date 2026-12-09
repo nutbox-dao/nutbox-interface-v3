@@ -5,6 +5,7 @@ const POOL_TYPES = new Set([
   'staking',
   'locking',
   'basket-tvl',
+  'social-curation',
   'index-broker-nft',
 ]);
 
